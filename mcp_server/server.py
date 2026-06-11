@@ -13,7 +13,8 @@ To register with Claude Desktop / Claude Code first run:
 """
 
 import base64
-from datetime import datetime
+import json
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 from typing import Any
@@ -104,7 +105,9 @@ def search_earnings(
     filters: list[models.Condition] = []
     if ticker:
         filters.append(
-            models.FieldCondition(key="ticker", match=models.MatchValue(value=ticker))
+            models.FieldCondition(
+                key="ticker", match=models.MatchValue(value=ticker.upper())
+            )
         )
 
     if date_range:
@@ -114,9 +117,11 @@ def search_earnings(
 
         filters.append(
             models.FieldCondition(
-                key="date", range=models.DatetimeRange(lte=start_date, gte=end_date)
+                key="date", range=models.DatetimeRange(gte=start_date, lte=end_date)
             )
         )
+
+    qdrant_filter = models.Filter(must=filters) if filters else None
 
     # TODO Step 3: Run the vector search.
     #   The collection stores TWO named vectors per chunk — `text` and
@@ -137,8 +142,11 @@ def search_earnings(
 
     results = client.query_points(
         collection_name=COLLECTION_NAME,
-        query_vector=query_vector,
-        query_filter=models.Filter(must=filters),
+        query=query_vector,
+        using="text",
+        query_filter=qdrant_filter,
+        limit=5,
+        with_payload=True,
     )
 
     return [
@@ -156,30 +164,6 @@ def search_earnings(
         for r in results.points
         if r.payload
     ]
-
-    # TODO Step 4: Format the results.
-    #   Return a list of dicts, one per result, containing:
-    #       point_id, ticker, company, quarter, year,
-    #       chunk_text, speaker, start_time, score
-    #
-    #   Example:
-    #   return [
-    #       {
-    #           "point_id": str(r.id),
-    #           "ticker": r.payload.get("ticker"),
-    #           "company": r.payload.get("company"),
-    #           "quarter": r.payload.get("quarter"),
-    #           "year": r.payload.get("year"),
-    #           "chunk_text": r.payload.get("chunk_text"),
-    #           "speaker": r.payload.get("speaker"),
-    #           "start_time": r.payload.get("start_time"),
-    #           "score": r.score,
-    #       }
-    #       for r in results.points
-    #   ]
-
-    # Remove this placeholder once you've implemented the steps above
-    # return [{"error": "search_earnings is not yet implemented — complete the TODOs!"}]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -236,8 +220,6 @@ def get_audio_clip(point_id: str) -> dict[str, Any]:
         )
     }
 
-    return {"error": "get_audio_clip is not yet implemented — complete the TODOs!"}
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tool 3: get_news_context
@@ -260,33 +242,161 @@ def get_news_context(point_id: str) -> dict[str, Any]:
         Dict with keys: ticker, date, articles (list of article dicts).
         On error, returns {"error": "<message>"}.
     """
-    # TODO: Implement get_news_context
-    #
-    # Step 1: Retrieve the point from Qdrant (same as in get_audio_clip)
-    #
-    # Step 2: Extract ticker and date from payload
-    #   ticker = payload.get("ticker", "")
-    #   date   = payload.get("date", "")
-    #
-    # Step 3: Build the expected cache file path
-    #   cache_path = ASKNEWS_CACHE_DIR / f"{ticker}_{date}.json"
-    #
-    # Step 4a: If cache exists, load and return it
-    #   if cache_path.exists():
-    #       return json.loads(cache_path.read_text())
-    #
-    # Step 4b: If not cached, try a live AskNews call
-    #   (requires ASKNEWS_CLIENT_ID and ASKNEWS_CLIENT_SECRET in .env)
-    #   from asknews_sdk import AskNewsSDK
-    #   sdk = AskNewsSDK(
-    #       client_id=os.getenv("ASKNEWS_CLIENT_ID"),
-    #       client_secret=os.getenv("ASKNEWS_CLIENT_SECRET"),
-    #   )
-    #   Then search, format results, save to cache, and return.
-    #
-    # Step 4c: If no cache and no credentials, return an informative error
+    try:
+        # Step 1: Retrieve the point from Qdrant
+        points = client.retrieve(
+            collection_name=COLLECTION_NAME,
+            ids=[point_id],
+            with_payload=True,
+        )
+        if not points:
+            return {"error": f"Point {point_id} not found"}
 
-    return {"error": "get_news_context is not yet implemented — complete the TODOs!"}
+        payload = points[0].payload
+        if payload is None:
+            return {"error": f"Point {point_id} has no payload"}
+
+        # Step 2: Extract context fields from the payload
+        ticker: str = payload.get("ticker", "")
+        company: str = payload.get("company", "")
+        quarter: str = payload.get("quarter", "")
+        year: int = payload.get("year", 0)
+        date: str = payload.get("date", "")  # "YYYY-MM-DD"
+        speaker: str = payload.get("speaker", "")
+        chunk_text: str = payload.get("chunk_text", "")
+
+        # Step 3: Check the on-disk AskNews cache first.
+        # The ingestion pipeline writes one file per chunk keyed by point_id.
+        cache_path = ASKNEWS_CACHE_DIR / f"{ticker}_{date}_{point_id}.json"
+        if cache_path.exists():
+            return json.loads(cache_path.read_text())
+
+        # Step 4: No cache — try a live AskNews DeepNews call.
+        asknews_key = os.getenv("ASKNEWS_API_KEY", "")
+        if not asknews_key:
+            return {
+                "ticker": ticker,
+                "date": date,
+                "articles": [],
+                "note": (
+                    "No AskNews cache found and ASKNEWS_API_KEY not set. "
+                    "Run ingest/04_build_asknews_context.py to pre-populate the cache."
+                ),
+            }
+
+        from asknews_sdk import AskNewsSDK  # noqa: PLC0415
+        from asknews_sdk.dto.deepnews import (  # noqa: PLC0415
+            AnthropicTextDelta,
+            ContentBlockDeltaEvent,
+            CreateDeepNewsResponseStreamChunkV2,
+            CreateDeepNewsResponseStreamSource,
+            CreateDeepNewsResponseStreamSourcesNewsSource,
+            CreateDeepNewsResponseStreamSourcesWebSource,
+        )
+
+        ask = AskNewsSDK(api_key=asknews_key)
+        call_dt = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+
+        prompt = (
+            f"Use the search_news, search_x_twitter, search_wikipedia, and search_google "
+            f"tools to find information relevant to this specific moment from the "
+            f"{company} ({ticker}) {quarter} {year} earnings call on {date}.\n\n"
+            f"The speaker is {speaker}, and they said:\n\"{chunk_text}\"\n\n"
+            f"Search for news/tweets ±7 days around {call_dt.date()} that explain the macro "
+            f"events, market conditions, or company-specific news providing context for what "
+            f"{speaker} was discussing."
+        )
+
+        response = ask.chat.get_deep_news(
+            messages=[{"role": "user", "content": prompt}],
+            search_depth=1,
+            max_depth=4,
+            sources=["asknews", "google", "x", "wiki"],
+            stream=True,
+            return_sources=True,
+            model="claude-sonnet-4-6",
+            engine="v2.0",
+            only_cited_sources=True,
+        )
+
+        full_text_parts: list[str] = []
+        articles: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for message in response:
+            if isinstance(message, CreateDeepNewsResponseStreamChunkV2):
+                event = message.choices[0].delta
+                if isinstance(event, ContentBlockDeltaEvent) and isinstance(
+                    event.delta, AnthropicTextDelta
+                ):
+                    full_text_parts.append(event.delta.text)
+                continue
+
+            if not isinstance(message, CreateDeepNewsResponseStreamSource):
+                continue
+
+            if isinstance(message.source, CreateDeepNewsResponseStreamSourcesNewsSource):
+                item = message.source.data
+                aid = str(item.article_id)
+                if aid in seen_ids:
+                    continue
+                articles.append(
+                    {
+                        "title": item.eng_title or item.title,
+                        "summary": item.summary,
+                        "sentiment": item.sentiment,
+                        "source": item.source_id,
+                        "url": str(item.article_url),
+                        "published_at": str(item.pub_date),
+                    }
+                )
+                seen_ids.add(aid)
+
+            elif isinstance(
+                message.source, CreateDeepNewsResponseStreamSourcesWebSource
+            ):
+                item = message.source.data
+                aid = str(item.url)
+                if aid in seen_ids:
+                    continue
+                articles.append(
+                    {
+                        "title": item.title,
+                        "summary": " ".join(item.key_points)
+                        if item.key_points
+                        else item.raw_text,
+                        "source": item.source,
+                        "url": str(item.url),
+                        "published_at": item.published,
+                    }
+                )
+                seen_ids.add(aid)
+
+        # Extract the model's final analysis from the streamed text.
+        full_text = "".join(full_text_parts)
+        start = full_text.find("<final_answer>")
+        end = full_text.find("</final_answer>")
+        analysis = (
+            full_text[start + len("<final_answer>") : end].strip()
+            if start != -1 and end != -1
+            else full_text.strip()
+        )
+
+        result = {
+            "ticker": ticker,
+            "date": date,
+            "window": f"{(call_dt - timedelta(days=7)).date()} → {call_dt.date()}",
+            "analysis": analysis,
+            "articles": articles,
+        }
+
+        # Cache for offline reuse next time.
+        ASKNEWS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(result, indent=2))
+
+        return result
+
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -309,49 +419,51 @@ def recommend_similar(point_id: str) -> list[dict[str, Any]]:
         List of up to 5 similar chunks with point_id, ticker, chunk_text,
         score, quarter, year.  On error, returns [{"error": "<message>"}].
     """
-    # TODO: Implement recommend_similar
-    #
-    # qdrant-client ≥1.9 removed recommend() — use query_points() instead:
-    #
-    # Step 1: Fetch the seed point's stored vectors.
-    #   For named-vector collections, with_vectors=True returns a dict:
-    #       pts[0].vector == {"text": [...], "audio": [...]}
-    #
-    #   pts = client.retrieve(
-    #       collection_name=COLLECTION_NAME,
-    #       ids=[point_id],
-    #       with_vectors=True,
-    #   )
-    #   if not pts:
-    #       return [{"error": f"Point {point_id} not found"}]
-    #   seed_text = pts[0].vector["text"]   # use text-side for topical sim
-    #
-    # Step 2: Search for nearest neighbours, excluding the seed point itself
-    #   from qdrant_client.models import Filter, HasIdCondition
-    #
-    #   results = client.query_points(
-    #       collection_name=COLLECTION_NAME,
-    #       query=seed_text,
-    #       using="text",
-    #       query_filter=Filter(must_not=[HasIdCondition(has_id=[point_id])]),
-    #       limit=5,
-    #       with_payload=True,
-    #   )
-    #
-    # Step 3: Format and return results (use results.points, not results directly)
-    #   return [
-    #       {
-    #           "point_id": str(r.id),
-    #           "ticker": r.payload.get("ticker"),
-    #           "chunk_text": r.payload.get("chunk_text"),
-    #           "score": r.score,
-    #           "quarter": r.payload.get("quarter"),
-    #           "year": r.payload.get("year"),
-    #       }
-    #       for r in results.points
-    #   ]
+    try:
+        # Step 1: Fetch the seed point's stored vectors. For named-vector
+        # collections, with_vectors=True returns pts[0].vector as a dict like
+        # {"text": [...], "audio": [...]}. Use the text vector for topical sim.
+        pts = client.retrieve(
+            collection_name=COLLECTION_NAME,
+            ids=[point_id],
+            with_vectors=True,
+        )
+        if not pts:
+            return [{"error": f"Point {point_id} not found"}]
 
-    return [{"error": "recommend_similar is not yet implemented — complete the TODOs!"}]
+        seed_vectors = pts[0].vector
+        seed_text = (
+            seed_vectors["text"] if isinstance(seed_vectors, dict) else seed_vectors
+        )
+
+        # Step 2: Search for nearest neighbours, excluding the seed itself.
+        results = client.query_points(
+            collection_name=COLLECTION_NAME,
+            query=seed_text,
+            using="text",
+            query_filter=models.Filter(
+                must_not=[models.HasIdCondition(has_id=[point_id])]
+            ),
+            limit=5,
+            with_payload=True,
+        )
+
+        # Step 3: Format and return the results.
+        return [
+            {
+                "point_id": str(r.id),
+                "ticker": payload.get("ticker"),
+                "chunk_text": payload.get("chunk_text"),
+                "score": r.score,
+                "quarter": payload.get("quarter"),
+                "year": payload.get("year"),
+            }
+            for r in results.points
+            for payload in [r.payload or {}]
+        ]
+
+    except Exception as exc:
+        return [{"error": str(exc)}]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
